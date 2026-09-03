@@ -205,6 +205,10 @@ function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
                       })
                       const data = await res.json()
                       if (data.success && data.data) {
+                        // 记住我令牌：会话过期后静默重登用（30 天，绑定密码哈希）
+                        if (data.rememberToken) {
+                          localStorage.setItem('nexfab_remember', data.rememberToken)
+                        }
                         onSelect(data.data)
                       }
                     } catch {
@@ -363,8 +367,8 @@ function CRMApp() {
   useEffect(() => {
     // Check localStorage for saved user, then heal the server session cookie:
     // 1. try GET /api/auth/me — if the session cookie is still valid, sync the latest user data
-    // 2. if 401, re-login silently with the saved email to re-establish the session cookie
-    // 3. if re-login fails (user removed / deactivated), fall back to role selection
+    // 2. if 401, silently refresh with the remember token (nexfab_remember, 30 天，绑定密码哈希)
+    // 3. if refresh fails (token missing/expired/password changed), fall back to role selection
     const saved = localStorage.getItem('nexfab_user')
     if (!saved) return
     let savedUser: User | null = null
@@ -391,21 +395,31 @@ function CRMApp() {
           }
           return
         }
-        // Session expired — silently re-login to refresh the cookie
-        const loginRes = await fetch('/api/auth', {
+        // Session expired — silently refresh with the remember token
+        const rememberToken = localStorage.getItem('nexfab_remember')
+        if (!rememberToken) {
+          // 从未登录过或已登出 → 回角色卡
+          if (!cancelled) {
+            localStorage.removeItem('nexfab_user')
+            setCurrentUser(null)
+          }
+          return
+        }
+        const refreshRes = await fetch('/api/auth/refresh', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: savedUser.email }),
+          body: JSON.stringify({ rememberToken }),
         })
-        if (loginRes.ok) {
-          const loginData = await loginRes.json()
-          if (!cancelled && loginData.success && loginData.data) {
-            setCurrentUser(loginData.data)
-            localStorage.setItem('nexfab_user', JSON.stringify(loginData.data))
+        if (refreshRes.ok) {
+          const refreshData = await refreshRes.json()
+          if (!cancelled && refreshData.success && refreshData.data) {
+            setCurrentUser(refreshData.data)
+            localStorage.setItem('nexfab_user', JSON.stringify(refreshData.data))
           }
         } else if (!cancelled) {
-          // Account no longer available — back to role selection
+          // Remember token invalid (改密/停用/过期) — back to role selection
           localStorage.removeItem('nexfab_user')
+          localStorage.removeItem('nexfab_remember')
           setCurrentUser(null)
         }
       } catch {

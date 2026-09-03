@@ -1,6 +1,6 @@
 import { db } from '@/lib/db'
 import { NextRequest, NextResponse } from 'next/server'
-import { requireAuth, setSessionCookie, clearSessionCookie, toPublicUser, verifyPassword } from '@/lib/auth'
+import { requireAuth, setSessionCookie, clearSessionCookie, toPublicUser, verifyPassword, createRememberToken } from '@/lib/auth'
 
 /**
  * POST /api/auth  登录
@@ -27,7 +27,11 @@ export async function POST(request: NextRequest) {
     }
 
     await setSessionCookie(user.id)
-    return NextResponse.json({ success: true, data: toPublicUser(user) })
+    // 记住我令牌：客户端存 localStorage，会话过期后用于静默刷新（绑定当前密码哈希，改密即作废）
+    const rememberToken = user.passwordHash
+      ? createRememberToken(user.id, user.passwordHash)
+      : null
+    return NextResponse.json({ success: true, data: toPublicUser(user), rememberToken })
   } catch (error) {
     console.error('Auth login error:', error)
     return NextResponse.json({ success: false, error: '登录失败' }, { status: 500 })

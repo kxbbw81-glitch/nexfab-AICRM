@@ -122,6 +122,8 @@ export const useCRMStore = create<CRMState & CRMActions>((set) => ({
   logout: () => {
     if (typeof window !== 'undefined') {
       localStorage.removeItem('nexfab_user')
+      // 登出时同时清除记住我令牌，下次刷新不再静默重登
+      localStorage.removeItem('nexfab_remember')
       // 同步清除服务端会话 Cookie（失败不阻塞本地登出）
       fetch('/api/auth', { method: 'DELETE' }).catch(() => {})
     }

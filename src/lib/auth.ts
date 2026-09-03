@@ -83,6 +83,62 @@ export async function clearSessionCookie(): Promise<void> {
   store.set(SESSION_COOKIE, '', { httpOnly: true, path: '/', maxAge: 0 })
 }
 
+// ============ 记住我刷新令牌（Remember-me Refresh Token） ============
+
+/**
+ * 长效刷新令牌（30 天），存 localStorage，用于会话 Cookie 过期后的静默重登。
+ * 安全设计：
+ * - 令牌签名绑定用户「当前 passwordHash」——修改密码后旧令牌全部自动失效
+ * - 校验时从数据库实时加载用户，停用账号立即失效
+ * - 与会话令牌格式隔离（rt. 前缀），不会被会话校验逻辑误读
+ */
+export const REMEMBER_COOKIE_TTL_MS = 30 * 24 * 60 * 60 * 1000 // 30 天
+
+interface RememberPayload {
+  uid: string
+  iat: number
+  exp: number
+}
+
+function signRemember(body: string, passwordHash: string): string {
+  // 密钥 + 用户当前密码哈希双重绑定
+  return crypto
+    .createHmac('sha256', getSecret() + ':' + passwordHash)
+    .update(body)
+    .digest('base64url')
+}
+
+export function createRememberToken(userId: string, passwordHash: string): string {
+  const now = Date.now()
+  const payload: RememberPayload = { uid: userId, iat: now, exp: now + REMEMBER_COOKIE_TTL_MS }
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url')
+  return `rt.${body}.${signRemember(body, passwordHash)}`
+}
+
+/**
+ * 校验刷新令牌：签名（含当前密码哈希绑定）+ 有效期 + 账号状态全部通过才放行。
+ * 通过后返回用户（供刷新端点重建会话 Cookie），否则 null。
+ */
+export async function verifyRememberToken(token: string): Promise<PublicUser | null> {
+  try {
+    const parts = token.split('.')
+    if (parts.length !== 3 || parts[0] !== 'rt') return null
+    const [, body, signature] = parts
+    if (!body || !signature) return null
+    const payload = JSON.parse(Buffer.from(body, 'base64url').toString()) as RememberPayload
+    if (!payload.uid || !payload.exp || payload.exp < Date.now()) return null
+    const user = await db.user.findUnique({ where: { id: payload.uid } })
+    if (!user || !user.isActive || !user.passwordHash) return null
+    const expected = signRemember(body, user.passwordHash)
+    const a = Buffer.from(signature)
+    const b = Buffer.from(expected)
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null
+    return toPublicUser(user)
+  } catch {
+    return null
+  }
+}
+
 // ============ 会话用户 ============
 
 export type PublicUser = Omit<User, 'passwordHash'>
