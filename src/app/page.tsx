@@ -112,7 +112,34 @@ function installApiBasePathPatch() {
         }
       }
     }
-    return originalFetch(input, init)
+        const response = originalFetch(input, init)
+    // 修复说明：[高危-会话体验]，原因：登录后任意接口 401 时各视图只弹 toast，用户停在假登录态；全局拦截 401 →
+    // 先尝试记住我令牌静默重登一次，失败则清空本地状态回到角色卡登录页。
+    return response.then(async (res) => {
+      if (res.status === 401 && !String(input).includes('/api/auth')) {
+        try {
+          const remember = localStorage.getItem('nexfab_remember')
+          if (remember) {
+            const refreshRes = await originalFetch(`${basePath || ''}/api/auth/refresh`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ rememberToken: remember }),
+            })
+            if (refreshRes.ok) {
+              const refreshData = await refreshRes.json().catch(() => null)
+              if (refreshData?.rememberToken) localStorage.setItem('nexfab_remember', refreshData.rememberToken)
+              return originalFetch(input, init)
+            }
+          }
+        } catch {
+          // 静默重登失败，走登出
+        }
+        localStorage.removeItem('nexfab_remember')
+        localStorage.removeItem('nexfab_user')
+        window.location.reload()
+      }
+      return res
+    })
   }) as typeof window.fetch
 }
 
@@ -125,6 +152,11 @@ const roleCards = [
 ]
 
 function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
+  // 修复说明：[高危-硬编码凭据]，原因：角色卡原以明文密码 'admin' 自动登录，等于公开登录凭据；
+  // 现默认要求手输密码，仅 NEXT_PUBLIC_DEMO_MODE=true 时自动填充演示密码。
+  const [passwords, setPasswords] = useState<Record<string, string>>({})
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authLoading, setAuthLoading] = useState<string | null>(null)
   // 修复说明：[可用性]，原因：首屏初始 opacity 为 0，脚本延迟或缓存异常时会呈现空白页。
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50 via-white to-teal-50 dark:from-emerald-950 dark:via-background dark:to-teal-950 flex items-center justify-center p-4 workbench-bg">
@@ -181,6 +213,7 @@ function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
         </div>
 
         {/* Role Cards */}
+        {authError && <p role="alert" className="mb-4 rounded-md border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{authError}</p>}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {roleCards.map((card, i) => {
             const Icon = card.icon
@@ -197,11 +230,20 @@ function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
                     card.borderColor,
                   )}
                   onClick={async () => {
+                    if (authLoading) return
                     try {
+                      const demoMode = process.env.NEXT_PUBLIC_DEMO_MODE === 'true'
+                      const demoPassword = demoMode ? 'admin' : (passwords[card.role] ?? '')
+                      if (!demoPassword) {
+                        setAuthError(`请在输入框输入「${card.label}」账号的密码后登录`)
+                        return
+                      }
+                      setAuthError(null)
+                      setAuthLoading(card.role)
                       const res = await fetch('/api/auth', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ email: card.email, password: 'admin' }),
+                        body: JSON.stringify({ email: card.email, password: demoPassword }),
                       })
                       const data = await res.json()
                       if (data.success && data.data) {
@@ -210,24 +252,14 @@ function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
                           localStorage.setItem('nexfab_remember', data.rememberToken)
                         }
                         onSelect(data.data)
+                      } else {
+                        setAuthError(data.error || `「${card.label}」登录失败，请检查密码或稍后重试`)
                       }
                     } catch {
-                      // fallback: create a mock user
-                      const mockUser: User = {
-                        id: `mock-${card.role}`,
-                        email: card.email,
-                        name: card.label,
-                        primaryRole: card.role,
-                        department: card.role === 'finance' ? '财务部' : card.role === 'sales_manager' ? '销售部' : '总经办',
-                        tenantId: 1,
-                        passwordHash: null,
-                        avatar: null,
-                        additionalRoles: '[]',
-                        isActive: true,
-                        createdAt: new Date(),
-                        updatedAt: new Date(),
-                      }
-                      onSelect(mockUser)
+                      // 修复说明：[登录可用性与安全]，原因：网络异常时原逻辑伪造已登录用户，且失败无提示。
+                      setAuthError('无法连接登录服务，请稍后重试')
+                    } finally {
+                      setAuthLoading(null)
                     }
                   }}
                 >
@@ -241,7 +273,18 @@ function RoleSelectionScreen({ onSelect }: { onSelect: (user: User) => void }) {
                         <p className="text-sm text-muted-foreground leading-relaxed">{card.desc}</p>
                       </div>
                     </div>
-                    <div className="mt-4 flex items-center justify-between">
+                    <div className="mt-3">
+                      {/* 修复说明：[高危-硬编码凭据]，原因：角色卡原以硬编码密码自动登录；生产要求手输密码（demo 模式自动填充）。 */}
+                      <input
+                        type="password"
+                        className="w-full rounded-md border border-slate-200 px-3 py-1.5 text-sm"
+                        placeholder={process.env.NEXT_PUBLIC_DEMO_MODE === 'true' ? '演示密码：admin' : '请输入登录密码'}
+                        value={passwords[card.role] ?? ''}
+                        onChange={(event) => setPasswords((old) => ({ ...old, [card.role]: event.target.value }))}
+                      />
+                      <span className="mt-1 block text-xs text-muted-foreground">{authLoading === card.role ? '正在登录…' : '输入密码后点击此卡片登录'}</span>
+                    </div>
+                    <div className="mt-3 flex items-center justify-between">
                       <Badge variant="secondary" className="text-xs">
                         {ROLE_LABELS[card.role as keyof typeof ROLE_LABELS] || card.role}
                       </Badge>
